@@ -42,7 +42,7 @@ async function generatePdfReceiptBuffer(type: string, data: any): Promise<Buffer
   const courseName = (data.courseName || '').replace(/_/g, ' ').toUpperCase();
   const paymentMode = data.paymentMode || 'N/A';
   const receivedBy = data.receivedBy || 'Authorized Officer';
-  const branch = (data.branch || 'Mankhurd').toUpperCase();
+  const branch = (data.branch || 'Kurla').toUpperCase();
 
   const darkGreen = rgb(0.004, 0.196, 0.125); // #013220 (Extreme Dark Green)
   const grayColor = rgb(0.4, 0.4, 0.4);
@@ -500,7 +500,7 @@ export async function generatePdfAdmissionFormBuffer(data: any): Promise<Buffer>
   const paymentMode = data.paymentMode || 'N/A';
   const guardianName = data.guardianName || '';
   const guardianRelation = data.guardianRelation || '';
-  const branch = (data.branch || 'Mankhurd').toUpperCase();
+  const branch = (data.branch || 'Kurla').toUpperCase();
   const photoUrl = data.photoUrl || '';
   const email = data.email || 'N/A';
   const schedule = data.schedule || [];
@@ -778,13 +778,18 @@ export async function generatePdfAdmissionFormBuffer(data: any): Promise<Buffer>
     // Address banner with top/bottom double lines
     targetPage.drawLine({ start: { x: 35, y: 706 }, end: { x: 560, y: 706 }, thickness: 1.5, color: blackColor });
 
-    const addressText = "TRUSTCARE INSTITUTE OF HEALTH SCIENCE, 1ST FLOOR, SHIVSENA OFFICE, BHARAT NAGAR, MANKHURD, MUMBAI - 400 088.";
-    const addrWidth = boldFont.widthOfTextAtSize(addressText, 8);
+    const addressText = "BANGLOW NUMBER : C20, NEAR NANDIKESHWAR MANDIR, NEAR TILAKNAGAR STATION, KURLA (EAST) KAMGAR NAGAR.";
+    let addrSize = 8;
+    let addrWidth = boldFont.widthOfTextAtSize(addressText, addrSize);
+    if (addrWidth > 520) {
+      addrSize = (520 / addrWidth) * addrSize;
+      addrWidth = boldFont.widthOfTextAtSize(addressText, addrSize);
+    }
     const addrX = 35 + (525 - addrWidth) / 2;
     targetPage.drawText(addressText, {
       x: addrX,
       y: 694,
-      size: 8,
+      size: addrSize,
       font: boldFont,
       color: blackColor,
     });
@@ -1380,7 +1385,7 @@ function generateEmailTemplate(type: string, data: any, logoBase64: string = "")
   const courseName = (data.courseName || '').replace(/_/g, ' ').toUpperCase();
   const paymentMode = data.paymentMode || 'N/A';
   const amountPaid = (data.amountPaid || data.totalAmount || 0).toLocaleString('en-IN');
-  const branch = data.branch || 'Mankhurd';
+  const branch = data.branch || 'Kurla';
 
   let receiptTypeLabel = '';
   let additionalRows = '';
@@ -1520,6 +1525,7 @@ function generateEmailTemplate(type: string, data: any, logoBase64: string = "")
       <!-- Footer -->
       <div style="background-color: #f1f5f9; padding: 16px 24px; text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0;">
         <p style="margin: 0 0 4px 0;">TrustCare Institute of Health Science • ${branch} Branch</p>
+        <p style="margin: 0 0 4px 0;">Banglow Number : C20, Near Nandikeshwar Mandir, Near TilakNagar Station, Kurla (East) Kamgar Nagar</p>
         <p style="margin: 0;">Email: trustcareinstitute03@gmail.com</p>
       </div>
     </div>

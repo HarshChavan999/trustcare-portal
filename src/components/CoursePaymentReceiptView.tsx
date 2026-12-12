@@ -874,7 +874,7 @@ export function openCoursePaymentReceipt(data: ReceiptData) {
 
     <!-- Address -->
     <div style="border-top:1.5px solid #000;border-bottom:1.5px solid #000;text-align:center;font-weight:800;font-size:10.5px;padding:5px 0;color:#000;margin-bottom:12px;text-transform:uppercase;position:relative;z-index:2;">
-      TRUSTCARE INSTITUTE OF HEALTH SCIENCE, 1ST FLOOR, SHIVSENA OFFICE, BHARAT NAGAR, MANKHURD, MUMBAI - 400 088.
+      Banglow Number : C20, Near Nandikeshwar Mandir, Near TilakNagar Station, Kurla (East) Kamgar Nagar.
     </div>
 
     <!-- Title Banner -->

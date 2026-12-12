@@ -474,7 +474,7 @@ export default function AdmissionView({
                       setFirstName("");
                       setMiddleName("");
                       setLastName("");
-                      // Branch is fixed to Mankhurd (main)
+                      // Branch is fixed to Kurla (main)
                       setCourse("");
                       setEmail("");
                     }
@@ -612,7 +612,7 @@ export default function AdmissionView({
                 <label className="block text-xs font-semibold text-slate-400">Branch*</label>
                 <input
                   type="text"
-                  value={branch === "main" ? "Mankhurd (Main)" : branch.charAt(0).toUpperCase() + branch.slice(1)}
+                  value={branch === "main" ? "Kurla (Main)" : branch.charAt(0).toUpperCase() + branch.slice(1)}
                   className="w-full bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-400 cursor-not-allowed font-semibold"
                   readOnly
                 />
