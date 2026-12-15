@@ -15,6 +15,14 @@ import {
   deleteDoc
 } from "firebase/firestore";
 
+export interface EmailStatusUpdate {
+  emailStatus: "sent" | "deferred" | "bounced" | "failed";
+  emailStatusReason: string;
+  emailStatusCode?: string;
+  emailStatusUpdatedAt: string;
+  emailLastSubject?: string;
+}
+
 export interface AdmissionData {
   id?: string;
   receiptNumber: string;
@@ -39,6 +47,11 @@ export interface AdmissionData {
   email?: string;
   examFee?: number;
   startingYearFee?: number;
+  emailStatus?: "sent" | "deferred" | "bounced" | "failed";
+  emailStatusReason?: string;
+  emailStatusCode?: string;
+  emailStatusUpdatedAt?: string;
+  emailLastSubject?: string;
 }
 
 // Generate the next receipt number (e.g. AR-0001, AR-0024)
@@ -380,11 +393,136 @@ export async function deleteAdmission(admissionId: string) {
 
 export async function updateAdmissionEmail(admissionId: string, email: string) {
   try {
-    await updateDoc(doc(db, "admissions", admissionId), { email: email.trim() });
+    await updateDoc(doc(db, "admissions", admissionId), {
+      email: email.trim(),
+      emailStatus: null,
+      emailStatusReason: null,
+      emailStatusCode: null,
+      emailStatusUpdatedAt: null,
+    });
     return { success: true, message: "Email updated successfully" };
   } catch (error: any) {
     console.error("Error updating admission email:", error);
     return { success: false, message: error.message || "Failed to update email" };
+  }
+}
+
+export async function updateAdmissionEmailStatus(
+  admissionId: string,
+  status: EmailStatusUpdate
+) {
+  try {
+    await updateDoc(doc(db, "admissions", admissionId), {
+      emailStatus: status.emailStatus,
+      emailStatusReason: status.emailStatusReason,
+      emailStatusCode: status.emailStatusCode || null,
+      emailStatusUpdatedAt: status.emailStatusUpdatedAt,
+      ...(status.emailLastSubject ? { emailLastSubject: status.emailLastSubject } : {}),
+    });
+    return { success: true };
+  } catch (error: any) {
+    console.error("Error updating admission email status:", error);
+    return { success: false, message: error.message || "Failed to update email status" };
+  }
+}
+
+export async function recordEmailFeedbackByStudent(
+  params: { enrollmentId?: string; email?: string },
+  status: EmailStatusUpdate
+) {
+  try {
+    const admissionsRef = collection(db, "admissions");
+    let snap = null;
+
+    if (params.enrollmentId) {
+      snap = await getDocs(query(admissionsRef, where("enrollmentId", "==", params.enrollmentId)));
+    }
+    if ((!snap || snap.empty) && params.email) {
+      snap = await getDocs(query(admissionsRef, where("email", "==", params.email.trim())));
+    }
+    if (!snap || snap.empty) {
+      return { success: false, message: "No matching admission record found" };
+    }
+
+    await Promise.all(
+      snap.docs.map((d) =>
+        updateDoc(doc(db, "admissions", d.id), {
+          emailStatus: status.emailStatus,
+          emailStatusReason: status.emailStatusReason,
+          emailStatusCode: status.emailStatusCode || null,
+          emailStatusUpdatedAt: status.emailStatusUpdatedAt,
+          ...(status.emailLastSubject ? { emailLastSubject: status.emailLastSubject } : {}),
+        })
+      )
+    );
+    return { success: true };
+  } catch (error: any) {
+    console.error("Error recording email feedback:", error);
+    return { success: false, message: error.message || "Failed to record email feedback" };
+  }
+}
+
+export async function sendEmailWithTracking(params: {
+  to: string;
+  type: "admission" | "installment" | "exam" | "admission_form";
+  data: any;
+  admissionId?: string;
+  enrollmentId?: string;
+}): Promise<{ ok: boolean; status: EmailStatusUpdate; provider?: string; error?: string }> {
+  const now = new Date().toISOString();
+  try {
+    const res = await fetch("/api/send-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: params.to,
+        type: params.type,
+        data: params.data,
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+
+    const status: EmailStatusUpdate = res.ok
+      ? {
+          emailStatus: "sent",
+          emailStatusReason: `Accepted by ${body.provider || "mail server"} (awaiting delivery)`,
+          emailStatusCode: body.provider || "OK",
+          emailStatusUpdatedAt: now,
+          emailLastSubject: body.subject,
+        }
+      : {
+          emailStatus: "failed",
+          emailStatusReason: body.error || `Failed to send email (HTTP ${res.status})`,
+          emailStatusCode: body.code || String(res.status),
+          emailStatusUpdatedAt: now,
+        };
+
+    if (params.admissionId) {
+      await updateAdmissionEmailStatus(params.admissionId, status);
+    } else {
+      await recordEmailFeedbackByStudent(
+        { enrollmentId: params.enrollmentId || params.data?.enrollmentId, email: params.to },
+        status
+      );
+    }
+
+    return { ok: res.ok, status, provider: body.provider, error: body.error };
+  } catch (err: any) {
+    const status: EmailStatusUpdate = {
+      emailStatus: "failed",
+      emailStatusReason: err?.message || "Network error while sending email",
+      emailStatusCode: "NETWORK_ERROR",
+      emailStatusUpdatedAt: now,
+    };
+    if (params.admissionId) {
+      await updateAdmissionEmailStatus(params.admissionId, status);
+    } else {
+      await recordEmailFeedbackByStudent(
+        { enrollmentId: params.enrollmentId || params.data?.enrollmentId, email: params.to },
+        status
+      );
+    }
+    return { ok: false, status, error: status.emailStatusReason };
   }
 }
 

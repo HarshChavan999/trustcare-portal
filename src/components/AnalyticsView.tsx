@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { UserProfile } from "../lib/services/authService";
 import { getFeeStructureData, deleteFeeStructure } from "../lib/services/paymentService";
-import { getAdmissionAnalytics, AdmissionData, deleteAdmission, updateAdmissionPhotoUrl, uploadStudentPhoto, updateAdmissionEmail } from "../lib/services/admissionService";
+import { getAdmissionAnalytics, AdmissionData, deleteAdmission, updateAdmissionPhotoUrl, uploadStudentPhoto, updateAdmissionEmail, updateAdmissionEmailStatus, sendEmailWithTracking } from "../lib/services/admissionService";
 import { getInquiryAnalytics, InquiryData, deleteInquiry } from "../lib/services/inquiryService";
 import { 
   GraduationCap, 
@@ -34,7 +34,8 @@ import {
   Printer,
   Pencil,
   Check,
-  X
+  X,
+  RefreshCw
 } from "lucide-react";
 import { CircleIndianRupee } from "./CircleIndianRupee";
 import { openInstallmentReceipt } from "./CoursePaymentReceiptView";
@@ -77,6 +78,9 @@ export default function AnalyticsView({
   const [editingEmailValue, setEditingEmailValue] = useState("");
   const [savingEmailId, setSavingEmailId] = useState<string | null>(null);
   const [savedEmailSuccessId, setSavedEmailSuccessId] = useState<string | null>(null);
+  const [sendingEmailId, setSendingEmailId] = useState<string | null>(null);
+  const [syncingBounces, setSyncingBounces] = useState(false);
+  const [bounceSyncSummary, setBounceSyncSummary] = useState<string | null>(null);
   
   // Sorting
   const [sortColumn, setSortColumn] = useState("timestamp");
@@ -101,7 +105,10 @@ export default function AnalyticsView({
           setFeeStructures(res.data || []);
         } else if (activeTab === "admission-analytics") {
           const res = await getAdmissionAnalytics();
-          setAdmissions(res.data || []);
+          const loaded = res.data || [];
+          setAdmissions(loaded);
+          // Silently sync Gmail bounce feedback in background
+          handleSyncEmailBounces(loaded, true);
         } else if (activeTab === "inquiry-analytics") {
           const res = await getInquiryAnalytics();
           setInquiries(res.data || []);
@@ -514,6 +521,89 @@ export default function AnalyticsView({
     }
   };
 
+  const handleSyncEmailBounces = async (sourceAdmissions?: AdmissionData[], silent = false) => {
+    const list = sourceAdmissions || admissions;
+    if (syncingBounces) return;
+    setSyncingBounces(true);
+    if (!silent) setBounceSyncSummary(null);
+
+    try {
+      const res = await fetch("/api/email-bounces?days=30");
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        if (!silent) setBounceSyncSummary(data.error || "Could not sync Gmail bounces");
+        return;
+      }
+
+      const bounces: Array<{
+        recipient: string;
+        status: "deferred" | "bounced";
+        smtpCode: string;
+        reason: string;
+        subject?: string;
+        enrollmentId?: string;
+        date: string;
+      }> = data.bounces || [];
+
+      if (bounces.length === 0) {
+        if (!silent) setBounceSyncSummary("No bounce notifications found in the last 30 days.");
+        return;
+      }
+
+      const updates = new Map<string, AdmissionData>();
+      let updatedCount = 0;
+
+      for (const bounce of bounces) {
+        // Match by enrollmentId first, then by email address
+        const matched = list.filter((a) => {
+          if (bounce.enrollmentId && a.enrollmentId?.toUpperCase() === bounce.enrollmentId.toUpperCase()) {
+            return true;
+          }
+          return (a.email || "").trim().toLowerCase() === bounce.recipient.toLowerCase();
+        });
+
+        for (const student of matched) {
+          if (!student.id) continue;
+          const existingTime = student.emailStatusUpdatedAt ? new Date(student.emailStatusUpdatedAt).getTime() : 0;
+          const bounceTime = new Date(bounce.date).getTime();
+
+          // Only apply if this bounce is newer or we don't have this bounce recorded yet
+          if (
+            bounceTime >= existingTime ||
+            (student.emailStatus !== bounce.status && student.emailStatusReason !== bounce.reason)
+          ) {
+            const statusPayload = {
+              emailStatus: bounce.status,
+              emailStatusReason: bounce.reason,
+              emailStatusCode: bounce.smtpCode,
+              emailStatusUpdatedAt: bounce.date,
+              emailLastSubject: bounce.subject,
+            };
+            await updateAdmissionEmailStatus(student.id, statusPayload);
+            updates.set(student.id, { ...student, ...statusPayload });
+            updatedCount++;
+          }
+        }
+      }
+
+      if (updates.size > 0) {
+        setAdmissions((prev) => prev.map((a) => (a.id && updates.has(a.id) ? updates.get(a.id)! : a)));
+      }
+
+      if (!silent || updatedCount > 0) {
+        setBounceSyncSummary(
+          updatedCount > 0
+            ? `Updated ${updatedCount} student email status${updatedCount > 1 ? "es" : ""} from Gmail`
+            : `Checked ${bounces.length} bounce(s) — all statuses up to date`
+        );
+      }
+    } catch (e: any) {
+      if (!silent) setBounceSyncSummary(e?.message || "Failed to sync bounces");
+    } finally {
+      setSyncingBounces(false);
+    }
+  };
+
   const handleSaveEmail = async (id: string) => {
     if (!id) return;
     setSavingEmailId(id);
@@ -521,7 +611,14 @@ export default function AnalyticsView({
     try {
       const res = await updateAdmissionEmail(id, newEmail);
       if (res.success) {
-        setAdmissions(prev => prev.map(a => (a.id === id || a.enrollmentId === id) ? { ...a, email: newEmail } : a));
+        setAdmissions(prev => prev.map(a => (a.id === id || a.enrollmentId === id) ? {
+          ...a,
+          email: newEmail,
+          emailStatus: undefined,
+          emailStatusReason: undefined,
+          emailStatusCode: undefined,
+          emailStatusUpdatedAt: undefined,
+        } : a));
         setSavedEmailSuccessId(id);
         setTimeout(() => {
           setSavedEmailSuccessId(null);
@@ -823,7 +920,25 @@ export default function AnalyticsView({
           <span className="font-semibold">entries per page</span>
         </div>
 
-        <div className="flex gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {activeTab === "admission-analytics" && (
+            <>
+              {bounceSyncSummary && (
+                <span className="text-[11px] font-medium text-teal-400 bg-teal-500/10 border border-teal-500/20 px-2.5 py-1 rounded-lg">
+                  {bounceSyncSummary}
+                </span>
+              )}
+              <button
+                onClick={() => handleSyncEmailBounces(undefined, false)}
+                disabled={syncingBounces}
+                className="flex-1 sm:flex-initial px-3 py-1.5 bg-teal-500/10 hover:bg-teal-500/20 text-teal-400 border border-teal-500/25 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer hover-lift shadow-md disabled:opacity-50"
+                title="Check Gmail inbox for Mail Delivery Subsystem bounces"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingBounces ? "animate-spin" : ""}`} />
+                {syncingBounces ? "Syncing..." : "Sync Email Status"}
+              </button>
+            </>
+          )}
           {selectedIds.size > 0 && userProfile?.role === "admin" && (
             <button
               onClick={handleBulkDelete}
@@ -916,6 +1031,7 @@ export default function AnalyticsView({
                     <th onClick={() => handleSort("enrollmentId")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none"><span className="flex items-center gap-1">Enrollment ID <ArrowUpDown className="h-3 w-3" /></span></th>
                     <th onClick={() => handleSort("studentName")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none"><span className="flex items-center gap-1">Student Name <ArrowUpDown className="h-3 w-3" /></span></th>
                     <th onClick={() => handleSort("email")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none min-w-[200px]"><span className="flex items-center gap-1">Email Address <ArrowUpDown className="h-3 w-3" /></span></th>
+                    <th onClick={() => handleSort("emailStatus")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none min-w-[220px]"><span className="flex items-center gap-1">Email Status <ArrowUpDown className="h-3 w-3" /></span></th>
                     <th onClick={() => handleSort("courseName")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none"><span className="flex items-center gap-1">Course <ArrowUpDown className="h-3 w-3" /></span></th>
                     <th onClick={() => handleSort("totalCourseFees")} className="px-4 py-3 cursor-pointer hover:bg-slate-900/25 select-none text-right">Course Fee</th>
                     <th className="px-4 py-3">Guardian Name</th>
@@ -985,6 +1101,63 @@ export default function AnalyticsView({
                       </td>
                       <td className="px-4 py-3 font-semibold text-slate-400">{row.enrollmentId}</td>
                       <td className="px-4 py-3 text-slate-100 font-semibold">{row.name}</td>
+                      <td className="px-4 py-3 whitespace-normal min-w-[220px] max-w-[280px]">
+                        {row.emailStatus ? (
+                          <div
+                            className="space-y-1 cursor-pointer"
+                            title={`${row.emailStatusReason || ""}${row.emailStatusUpdatedAt ? `\nUpdated: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : ""}`}
+                            onClick={() => {
+                              if (row.emailStatusReason) {
+                                alert(
+                                  `Email Status: ${row.emailStatus?.toUpperCase()}\n` +
+                                  `Student: ${row.studentName} (${row.enrollmentId})\n` +
+                                  `Email: ${row.email || "N/A"}\n` +
+                                  `Reason: ${row.emailStatusReason}` +
+                                  (row.emailStatusUpdatedAt ? `\nLast Checked: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : "")
+                                );
+                              }
+                            }}
+                          >
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border ${
+                                row.emailStatus === "sent"
+                                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/25"
+                                  : row.emailStatus === "deferred"
+                                  ? "bg-amber-500/10 text-amber-400 border-amber-500/25"
+                                  : "bg-rose-500/10 text-rose-400 border-rose-500/25"
+                              }`}
+                            >
+                              {row.emailStatus === "sent" && <CheckCircle2 className="h-2.5 w-2.5" />}
+                              {(row.emailStatus === "deferred" || row.emailStatus === "bounced" || row.emailStatus === "failed") && (
+                                <AlertCircle className="h-2.5 w-2.5" />
+                              )}
+                              {row.emailStatus === "deferred"
+                                ? "Delayed / Retrying"
+                                : row.emailStatus === "bounced"
+                                ? "Bounced"
+                                : row.emailStatus === "failed"
+                                ? "Send Failed"
+                                : "Sent"}
+                            </span>
+                            {row.emailStatusReason && (
+                              <p
+                                className={`text-[11px] leading-snug line-clamp-2 ${
+                                  row.emailStatus === "sent"
+                                    ? "text-slate-400"
+                                    : row.emailStatus === "deferred"
+                                    ? "text-amber-300/90"
+                                    : "text-rose-300/90"
+                                }`}
+                              >
+                                {row.emailStatusReason}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-600 italic">Not sent</span>
+                        )}
+                      </td>
+
                       <td className="px-4 py-3 text-slate-400 capitalize">{String(row.courseName).replace(/_/g, " ")}</td>
                       <td className="px-4 py-3 text-slate-450 font-medium">{row.paymentMode}</td>
                       <td className="px-4 py-3 text-right">₹{(row.admissionFee || 0).toLocaleString()}</td>
@@ -1024,6 +1197,63 @@ export default function AnalyticsView({
                       </td>
                       <td className="px-4 py-3 font-semibold text-slate-400">{row.enrollmentId}</td>
                       <td className="px-4 py-3 text-slate-100 font-semibold">{row.name}</td>
+                      <td className="px-4 py-3 whitespace-normal min-w-[220px] max-w-[280px]">
+                        {row.emailStatus ? (
+                          <div
+                            className="space-y-1 cursor-pointer"
+                            title={`${row.emailStatusReason || ""}${row.emailStatusUpdatedAt ? `\nUpdated: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : ""}`}
+                            onClick={() => {
+                              if (row.emailStatusReason) {
+                                alert(
+                                  `Email Status: ${row.emailStatus?.toUpperCase()}\n` +
+                                  `Student: ${row.studentName} (${row.enrollmentId})\n` +
+                                  `Email: ${row.email || "N/A"}\n` +
+                                  `Reason: ${row.emailStatusReason}` +
+                                  (row.emailStatusUpdatedAt ? `\nLast Checked: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : "")
+                                );
+                              }
+                            }}
+                          >
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border ${
+                                row.emailStatus === "sent"
+                                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/25"
+                                  : row.emailStatus === "deferred"
+                                  ? "bg-amber-500/10 text-amber-400 border-amber-500/25"
+                                  : "bg-rose-500/10 text-rose-400 border-rose-500/25"
+                              }`}
+                            >
+                              {row.emailStatus === "sent" && <CheckCircle2 className="h-2.5 w-2.5" />}
+                              {(row.emailStatus === "deferred" || row.emailStatus === "bounced" || row.emailStatus === "failed") && (
+                                <AlertCircle className="h-2.5 w-2.5" />
+                              )}
+                              {row.emailStatus === "deferred"
+                                ? "Delayed / Retrying"
+                                : row.emailStatus === "bounced"
+                                ? "Bounced"
+                                : row.emailStatus === "failed"
+                                ? "Send Failed"
+                                : "Sent"}
+                            </span>
+                            {row.emailStatusReason && (
+                              <p
+                                className={`text-[11px] leading-snug line-clamp-2 ${
+                                  row.emailStatus === "sent"
+                                    ? "text-slate-400"
+                                    : row.emailStatus === "deferred"
+                                    ? "text-amber-300/90"
+                                    : "text-rose-300/90"
+                                }`}
+                              >
+                                {row.emailStatusReason}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-600 italic">Not sent</span>
+                        )}
+                      </td>
+
                       <td className="px-4 py-3 text-slate-400 capitalize">{String(row.courseName).replace(/_/g, " ")}</td>
                       <td className="px-4 py-3 text-right font-extrabold text-rose-450">₹{(row.totalAmountDue || 0).toLocaleString()}</td>
                       <td className="px-4 py-3 capitalize text-slate-450 font-medium">{row.branch}</td>
@@ -1155,6 +1385,63 @@ export default function AnalyticsView({
                         )}
                       </td>
 
+                      <td className="px-4 py-3 whitespace-normal min-w-[220px] max-w-[280px]">
+                        {row.emailStatus ? (
+                          <div
+                            className="space-y-1 cursor-pointer"
+                            title={`${row.emailStatusReason || ""}${row.emailStatusUpdatedAt ? `\nUpdated: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : ""}`}
+                            onClick={() => {
+                              if (row.emailStatusReason) {
+                                alert(
+                                  `Email Status: ${row.emailStatus?.toUpperCase()}\n` +
+                                  `Student: ${row.studentName} (${row.enrollmentId})\n` +
+                                  `Email: ${row.email || "N/A"}\n` +
+                                  `Reason: ${row.emailStatusReason}` +
+                                  (row.emailStatusUpdatedAt ? `\nLast Checked: ${new Date(row.emailStatusUpdatedAt).toLocaleString()}` : "")
+                                );
+                              }
+                            }}
+                          >
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border ${
+                                row.emailStatus === "sent"
+                                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/25"
+                                  : row.emailStatus === "deferred"
+                                  ? "bg-amber-500/10 text-amber-400 border-amber-500/25"
+                                  : "bg-rose-500/10 text-rose-400 border-rose-500/25"
+                              }`}
+                            >
+                              {row.emailStatus === "sent" && <CheckCircle2 className="h-2.5 w-2.5" />}
+                              {(row.emailStatus === "deferred" || row.emailStatus === "bounced" || row.emailStatus === "failed") && (
+                                <AlertCircle className="h-2.5 w-2.5" />
+                              )}
+                              {row.emailStatus === "deferred"
+                                ? "Delayed / Retrying"
+                                : row.emailStatus === "bounced"
+                                ? "Bounced"
+                                : row.emailStatus === "failed"
+                                ? "Send Failed"
+                                : "Sent"}
+                            </span>
+                            {row.emailStatusReason && (
+                              <p
+                                className={`text-[11px] leading-snug line-clamp-2 ${
+                                  row.emailStatus === "sent"
+                                    ? "text-slate-400"
+                                    : row.emailStatus === "deferred"
+                                    ? "text-amber-300/90"
+                                    : "text-rose-300/90"
+                                }`}
+                              >
+                                {row.emailStatusReason}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-600 italic">Not sent</span>
+                        )}
+                      </td>
+
                       <td className="px-4 py-3 text-slate-400 capitalize">{String(row.courseName).replace(/_/g, " ")}</td>
                       <td className="px-4 py-3 text-right text-slate-100 font-bold">₹{(row.totalCourseFees || 0).toLocaleString()}</td>
                       <td className="px-4 py-3 text-slate-450">{row.guardianName || "-"}</td>
@@ -1162,43 +1449,59 @@ export default function AnalyticsView({
                       <td className="px-4 py-3 text-slate-550 text-[10px]">{row.user}</td>
                       <td className="px-4 py-3">
                         <button
+                          disabled={sendingEmailId === (row.id || row.enrollmentId)}
                           onClick={async () => {
+                            const rowKey = row.id || row.enrollmentId;
                             try {
-                              const email = row.email || "";
-                              if (!email) { 
-                                alert("No email address found for this student."); 
-                                return; 
+                              const email = (row.email || "").trim();
+                              if (!email) {
+                                alert("No email address found for this student.");
+                                return;
                               }
-                              alert("Sending email...");
-                              const res = await fetch("/api/send-email", {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                  to: email,
-                                  type: "admission",
-                                  data: {
-                                    receiptNo: row.receiptNumber,
-                                    date: row.date,
-                                    studentName: row.studentName,
-                                    courseName: row.courseName,
-                                    courseDuration: row.courseDuration || "1 Year",
-                                    amountPaid: row.admissionFee || 5000,
-                                    paymentMode: row.paymentMode || "Cash",
-                                    receivedBy: row.user || "Admin",
-                                    branch: row.branch.toUpperCase()
-                                  }
-                                })
+                              setSendingEmailId(rowKey);
+                              const result = await sendEmailWithTracking({
+                                to: email,
+                                type: "admission",
+                                admissionId: row.id,
+                                enrollmentId: row.enrollmentId,
+                                data: {
+                                  receiptNo: row.receiptNumber,
+                                  date: row.date,
+                                  studentName: row.studentName,
+                                  courseName: row.courseName,
+                                  courseDuration: row.courseDuration || "1 Year",
+                                  amountPaid: row.admissionFee || 5000,
+                                  paymentMode: row.paymentMode || "Cash",
+                                  receivedBy: row.user || "Admin",
+                                  branch: row.branch.toUpperCase(),
+                                },
                               });
-                              if (res.ok) alert("Email sent successfully!");
-                              else alert("Failed to send email.");
-                            } catch (e) {
-                              alert("Error sending email.");
+                              setAdmissions((prev) =>
+                                prev.map((a) =>
+                                  a.id === row.id || a.enrollmentId === row.enrollmentId
+                                    ? { ...a, ...result.status }
+                                    : a
+                                )
+                              );
+                              if (result.ok) {
+                                alert("Email sent successfully! Delivery status will update if any bounce occurs.");
+                              } else {
+                                alert(`Failed to send email: ${result.error || "Unknown error"}`);
+                              }
+                            } catch (e: any) {
+                              alert("Error sending email: " + (e?.message || "Unknown error"));
+                            } finally {
+                              setSendingEmailId(null);
                             }
                           }}
-                          className="px-2.5 py-1 mx-auto bg-blue-500/10 border border-blue-500/25 text-blue-400 hover:opacity-90 active:scale-95 transition-all rounded-lg flex items-center justify-center cursor-pointer hover-lift"
+                          className="px-2.5 py-1 mx-auto bg-blue-500/10 border border-blue-500/25 text-blue-400 hover:opacity-90 active:scale-95 transition-all rounded-lg flex items-center justify-center cursor-pointer hover-lift disabled:opacity-50"
                           title="Send Email"
                         >
-                          <Mail className="h-3.5 w-3.5" />
+                          {sendingEmailId === (row.id || row.enrollmentId) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Mail className="h-3.5 w-3.5" />
+                          )}
                         </button>
                       </td>
                       <td className="px-4 py-3">

@@ -1539,8 +1539,16 @@ export async function POST(req: Request) {
   try {
     const { to, type, data } = await req.json();
 
-    if (!to) {
-      return NextResponse.json({ error: "Missing recipient email 'to'" }, { status: 400 });
+    if (!to || typeof to !== 'string') {
+      return NextResponse.json({ error: "Missing recipient email 'to'", code: "MISSING_EMAIL" }, { status: 400 });
+    }
+
+    const trimmedTo = to.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedTo)) {
+      return NextResponse.json(
+        { error: `Invalid email address format: "${trimmedTo}"`, code: "INVALID_EMAIL" },
+        { status: 400 }
+      );
     }
 
     if (!type || !['admission', 'installment', 'exam', 'admission_form'].includes(type)) {
@@ -1639,19 +1647,39 @@ export async function POST(req: Request) {
 
         const mailOptions = {
           from: `"Trustcare Institute Of Health Science" <${fromEmail}>`,
-          to,
+          to: trimmedTo,
           subject,
           html: htmlContent,
           attachments: mailAttachments,
         };
 
         const result = await transporter.sendMail(mailOptions);
+        if (result.rejected && result.rejected.length > 0) {
+          return NextResponse.json(
+            {
+              error: `Recipient rejected by Gmail SMTP: ${result.rejected.join(", ")}`,
+              code: "SMTP_REJECTED",
+            },
+            { status: 422 }
+          );
+        }
         console.log(`[send-email] Successfully sent via Gmail SMTP:`, result.messageId);
-        return NextResponse.json({ success: true, provider: "gmail-smtp", messageId: result.messageId });
+        return NextResponse.json({
+          success: true,
+          provider: "gmail-smtp",
+          messageId: result.messageId,
+          subject,
+        });
       } catch (smtpErr: any) {
         console.error("[send-email] Gmail SMTP sending failed:", smtpErr);
         if (!hasAwsSes && !hasSendGrid) {
-          return NextResponse.json({ error: smtpErr.message || "Failed to send email via SMTP" }, { status: 500 });
+          return NextResponse.json(
+            {
+              error: smtpErr.response || smtpErr.message || "Failed to send email via SMTP",
+              code: smtpErr.responseCode ? String(smtpErr.responseCode) : smtpErr.code || "SMTP_ERROR",
+            },
+            { status: 500 }
+          );
         }
         console.warn("[send-email] Attempting fallback service...");
       }

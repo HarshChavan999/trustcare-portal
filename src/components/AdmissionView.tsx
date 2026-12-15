@@ -4,6 +4,7 @@ import { InquiryData } from "../lib/services/inquiryService";
 import {
   getNextReceiptNumber,
   saveAdmissionData,
+  sendEmailWithTracking,
   AdmissionData
 } from "../lib/services/admissionService";
 import { getCourse, getAllCourses, Course } from "../lib/services/courseService";
@@ -362,26 +363,21 @@ export default function AdmissionView({
       // Send email to student if email exists and user confirms
       if (email && window.confirm("Do you want to send the admission confirmation email to the student?")) {
         try {
-          await fetch("/api/send-email", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-              to: email,
-              type: "admission",
-              data: {
-                receiptNo: receiptNumber,
-                date: new Date(admissionDoc.date).toLocaleDateString("en-GB"),
-                studentName: studentName,
-                courseName: fullCourseName,
-                courseDuration: config.duration,
-                amountPaid: editableAdmissionFee,
-                paymentMode: paymentMode,
-                receivedBy: userProfile?.username || "Admin",
-                branch: branch.toUpperCase()
-              }
-            })
+          await sendEmailWithTracking({
+            to: email,
+            type: "admission",
+            enrollmentId,
+            data: {
+              receiptNo: receiptNumber,
+              date: new Date(admissionDoc.date).toLocaleDateString("en-GB"),
+              studentName: studentName,
+              courseName: fullCourseName,
+              courseDuration: config.duration,
+              amountPaid: editableAdmissionFee,
+              paymentMode: paymentMode,
+              receivedBy: userProfile?.username || "Admin",
+              branch: branch.toUpperCase()
+            }
           });
         } catch (mailErr) {
           console.warn("Error sending auto email receipt:", mailErr);
